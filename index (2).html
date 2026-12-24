@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Mini CAD</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:#1b2430;color:#e8f4ff;font:14px sans-serif}
+body{display:flex;flex-direction:column;height:100dvh}
+.bar{display:flex;gap:6px;overflow-x:auto;padding:6px;background:#111923;flex:none}
+button{flex:none;border:1px solid #3d566f;background:#223246;color:#e8f4ff;border-radius:6px;padding:9px 11px;font-size:14px}
+button.on{background:#2f8fd0}
+#view{flex:1;position:relative;min-height:0;touch-action:none}
+#view canvas{display:block}
+#msg{position:absolute;top:6px;left:8px;right:8px;pointer-events:none;color:#9fe8ff}
+#video{position:absolute;right:6px;bottom:6px;width:90px;transform:scaleX(-1);display:none;border:1px solid #39c6ff}
+#panel{flex:none;height:34%;display:flex;background:#111923;border-top:1px solid #3d566f}
+#tree,#props{overflow:auto;padding:6px}
+#tree{width:42%;border-right:1px solid #3d566f}
+#props{flex:1}
+#tree div{padding:8px 6px;border-radius:4px}
+#tree div.on{background:#2f8fd0}
+label{display:flex;justify-content:space-between;align-items:center;margin:4px 0;gap:6px}
+input,select{width:90px;background:#1b2430;color:#fff;border:1px solid #3d566f;border-radius:4px;padding:6px}
+#sketch{position:fixed;inset:0;background:#111923;display:none;flex-direction:column;align-items:center;justify-content:center;gap:10px}
+#pad{background:#1b2430;touch-action:none}
+</style>
+<script type="importmap">
+{"imports":{
+"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+"three-mesh-bvh":"https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.7.3/build/index.module.js",
+"three-bvh-csg":"https://cdn.jsdelivr.net/npm/three-bvh-csg@0.0.16/build/index.module.js"
+}}
+</script>
+</head>
+<body>
+<div class="bar" id="tools">
+  <button data-add="box">Box</button><button data-add="cylinder">Cylinder</button>
+  <button data-add="sphere">Sphere</button><button data-add="cone">Cone</button>
+  <button data-add="gear">Gear</button><button id="sketchBtn">Sketch + Pad</button>
+  <button id="hole">Hole</button>
+</div>
+<div class="bar">
+  <button data-view="iso">Iso</button><button data-view="top">Top</button>
+  <button data-view="front">Front</button><button data-view="right">Right</button>
+  <button id="wire">Wireframe</button><button id="hand">Hand control</button>
+  <button id="undo">Undo</button><button id="del">Delete</button>
+  <button id="stl">Export STL</button><button id="clear">New</button>
+</div>
+<div id="view"><div id="msg">Loading... (needs internet)</div><video id="video" playsinline muted></video></div>
+<div id="panel"><div id="tree"></div><div id="props"></div></div>
+<div id="sketch">
+  <div>Tap the corners in order (5 mm snap)</div>
+  <canvas id="pad" width="320" height="320"></canvas>
+  <label>Height (mm) <input id="height" type="number" value="10"></label>
+  <label>Operation <select id="sop"><option value="add">Pad (add)</option><option value="cut">Pocket (cut)</option></select></label>
+  <div style="display:flex;gap:8px"><button id="sUndo">Remove point</button><button id="sDone">Finish</button><button id="sCancel">Cancel</button></div>
+</div>
+
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { STLExporter } from "three/addons/exporters/STLExporter.js";
+import { Brush, Evaluator, ADDITION, SUBTRACTION } from "three-bvh-csg";
+
+const $ = id => document.getElementById(id);
+const view = $("view"), msg = $("msg");
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(45, 1, 1, 5000);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+view.prepend(renderer.domElement);
+const controls = new OrbitControls(camera, renderer.domElement);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x334455, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 1.4);
+sun.position.set(50, 80, 40);
+scene.add(sun, new THREE.GridHelper(200, 40, 0x557799, 0x334455), new THREE.AxesHelper(60));
+
+new ResizeObserver(() => {
+  const w = view.clientWidth, h = view.clientHeight;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}).observe(view);
+
+function setView(name) {
+  const d = { iso: [1, 0.8, 1], top: [0, 1, 0.001], front: [0, 0, 1], right: [1, 0, 0] }[name];
+  controls.target.set(0, 0, 0);
+  camera.position.set(...d).setLength(150);
+  controls.update();
+}
+setView("iso");
+
+// Model data
+const defaults = {
+  box: { width: 30, height: 20, depth: 30 },
+  cylinder: { diameter: 20, height: 30 },
+  sphere: { diameter: 30 },
+  cone: { diameter: 30, height: 30 },
+  gear: { teeth: 16, diameter: 40, thickness: 8 },
+  sketch: { height: 10 }
+};
+let features = [], selected = -1, history = [], wire = false;
+try { features = JSON.parse(localStorage.getItem("minicad")) || []; } catch (e) {}
+
+const snapshot = () => history.push(JSON.stringify(features));
+
+function geometry(f) {
+  const p = f.p;
+  if (f.type === "box") return new THREE.BoxGeometry(p.width, p.height, p.depth);
+  if (f.type === "cylinder") return new THREE.CylinderGeometry(p.diameter / 2, p.diameter / 2, p.height, 48);
+  if (f.type === "sphere") return new THREE.SphereGeometry(p.diameter / 2, 32, 24);
+  if (f.type === "cone") return new THREE.ConeGeometry(p.diameter / 2, p.height, 48);
+  const shape = new THREE.Shape();
+  if (f.type === "gear") {
+    const n = Math.max(6, Math.round(p.teeth)), R = p.diameter / 2, r = R * 0.82, pts = [];
+    for (let i = 0; i < n; i++)
+      [[0, r], [0.2, R], [0.45, R], [0.65, r]].forEach(([k, rad]) => {
+        const a = (i + k) * Math.PI * 2 / n;
+        pts.push(new THREE.Vector2(Math.cos(a) * rad, Math.sin(a) * rad));
+      });
+    shape.setFromPoints(pts);
+  } else {
+    shape.setFromPoints(f.points.map(([x, z]) => new THREE.Vector2(x, -z)));
+  }
+  const h = f.type === "gear" ? p.thickness : p.height;
+  const g = new THREE.ExtrudeGeometry(shape, { depth: h, bevelEnabled: false });
+  g.translate(0, 0, -h / 2);
+  g.rotateX(-Math.PI / 2);
+  return g;
+}
+
+function brush(f) {
+  const b = new Brush(geometry(f));
+  b.position.set(...f.pos);
+  b.rotation.set(...f.rot.map(THREE.MathUtils.degToRad));
+  b.updateMatrixWorld();
+  return b;
+}
+
+const evaluator = new Evaluator();
+evaluator.useGroups = false;
+const material = new THREE.MeshStandardMaterial({ color: 0x9fb4c8, metalness: 0.3, roughness: 0.5, flatShading: true });
+let part = null, ghost = null;
+
+function rebuild() {
+  if (part) scene.remove(part);
+  part = null;
+  try {
+    for (const f of features) {
+      const b = brush(f);
+      if (!part) { if (f.op === "add") part = b; continue; }
+      part = evaluator.evaluate(part, b, f.op === "add" ? ADDITION : SUBTRACTION);
+      part.updateMatrixWorld();
+    }
+    msg.textContent = "Drag: rotate, pinch: zoom, two fingers: move";
+  } catch (e) { msg.textContent = "Could not build: " + e.message; }
+  if (part) { part.material = material; material.wireframe = wire; scene.add(part); }
+  showGhost();
+  try { localStorage.setItem("minicad", JSON.stringify(features)); } catch (e) {}
+}
+
+function showGhost() {
+  if (ghost) scene.remove(ghost);
+  ghost = null;
+  const f = features[selected];
+  if (!f) return;
+  const b = brush(f);
+  ghost = new THREE.LineSegments(new THREE.EdgesGeometry(b.geometry),
+    new THREE.LineBasicMaterial({ color: f.op === "cut" ? 0xff7755 : 0xffdd33, depthTest: false }));
+  ghost.position.copy(b.position);
+  ghost.rotation.copy(b.rotation);
+  scene.add(ghost);
+}
+
+// Tree and properties
+function ui() {
+  const tree = $("tree"), props = $("props");
+  tree.innerHTML = "<b>Feature tree</b>";
+  features.forEach((f, i) => {
+    const d = document.createElement("div");
+    d.textContent = (i + 1) + ". " + f.type + (f.op === "cut" ? " (cut)" : "");
+    if (i === selected) d.className = "on";
+    d.onclick = () => { selected = i; ui(); showGhost(); };
+    tree.appendChild(d);
+  });
+  const f = features[selected];
+  props.innerHTML = f ? "<b>Properties (mm, degrees)</b>" : "Add a shape, then tap it in the tree to edit.";
+  if (!f) return;
+  const field = (name, value, set, positive) => {
+    const l = document.createElement("label"), i = document.createElement("input");
+    l.textContent = name;
+    i.type = "number";
+    i.value = value;
+    i.onchange = () => {
+      const v = parseFloat(i.value);
+      if (Number.isNaN(v) || (positive && v <= 0)) { i.value = value; return; }
+      snapshot(); set(v); rebuild(); ui();
+    };
+    l.appendChild(i);
+    props.appendChild(l);
+  };
+  Object.keys(f.p).forEach(k => field(k, f.p[k], v => f.p[k] = v, true));
+  ["X", "Y", "Z"].forEach((a, i) => field("Position " + a, f.pos[i], v => f.pos[i] = v));
+  ["X", "Y", "Z"].forEach((a, i) => field("Rotate " + a, f.rot[i], v => f.rot[i] = v));
+  const l = document.createElement("label"), s = document.createElement("select");
+  l.textContent = "Operation";
+  s.innerHTML = '<option value="add">Add</option><option value="cut">Cut</option>';
+  s.value = f.op;
+  s.onchange = () => { snapshot(); f.op = s.value; rebuild(); ui(); };
+  l.appendChild(s);
+  props.appendChild(l);
+}
+
+function add(type, extra = {}) {
+  snapshot();
+  features.push({ type, op: "add", p: { ...defaults[type] }, pos: [0, 0, 0], rot: [0, 0, 0], ...extra });
+  selected = features.length - 1;
+  rebuild(); ui();
+}
+document.querySelectorAll("[data-add]").forEach(b => b.onclick = () => add(b.dataset.add));
+document.querySelectorAll("[data-view]").forEach(b => b.onclick = () => setView(b.dataset.view));
+$("hole").onclick = () => add("cylinder", { op: "cut", p: { diameter: 10, height: 100 } });
+$("wire").onclick = () => { wire = !wire; material.wireframe = wire; $("wire").classList.toggle("on", wire); };
+$("undo").onclick = () => { if (history.length) { features = JSON.parse(history.pop()); selected = -1; rebuild(); ui(); } };
+$("del").onclick = () => { if (features[selected]) { snapshot(); features.splice(selected, 1); selected = -1; rebuild(); ui(); } };
+$("clear").onclick = () => { if (confirm("Start a new part?")) { snapshot(); features = []; selected = -1; rebuild(); ui(); } };
+$("stl").onclick = () => {
+  if (!part) return;
+  const m = part.clone();
+  m.geometry = part.geometry.clone().applyMatrix4(part.matrixWorld).rotateX(Math.PI / 2);
+  m.position.set(0, 0, 0); m.rotation.set(0, 0, 0); m.scale.set(1, 1, 1);
+  m.updateMatrixWorld();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([new STLExporter().parse(m)], { type: "model/stl" }));
+  a.download = "part.stl";
+  a.click();
+};
+
+// Sketcher: 320 px = 100 mm, top view
+const pad = $("pad"), ctx = pad.getContext("2d");
+let points = [];
+const px = v => (v + 50) * 3.2;
+function draw() {
+  ctx.clearRect(0, 0, 320, 320);
+  for (let v = -50; v <= 50; v += 5) {
+    ctx.strokeStyle = v === 0 ? "#88aacc" : "#2c3d50";
+    ctx.beginPath();
+    ctx.moveTo(px(v), 0); ctx.lineTo(px(v), 320);
+    ctx.moveTo(0, px(v)); ctx.lineTo(320, px(v));
+    ctx.stroke();
+  }
+  ctx.strokeStyle = ctx.fillStyle = "#ffdd33";
+  ctx.beginPath();
+  points.forEach(([x, z], i) => i ? ctx.lineTo(px(x), px(z)) : ctx.moveTo(px(x), px(z)));
+  if (points.length > 2) ctx.closePath();
+  ctx.stroke();
+  points.forEach(([x, z]) => ctx.fillRect(px(x) - 4, px(z) - 4, 8, 8));
+}
+pad.onpointerdown = e => {
+  const r = pad.getBoundingClientRect();
+  const snap = (v, size) => Math.round((v / size * 100 - 50) / 5) * 5;
+  const p = [snap(e.clientX - r.left, r.width), snap(e.clientY - r.top, r.height)];
+  if (!points.some(q => q[0] === p[0] && q[1] === p[1])) points.push(p);
+  draw();
+};
+$("sketchBtn").onclick = () => { points = []; draw(); $("sketch").style.display = "flex"; };
+$("sUndo").onclick = () => { points.pop(); draw(); };
+$("sCancel").onclick = () => $("sketch").style.display = "none";
+$("sDone").onclick = () => {
+  const h = parseFloat($("height").value);
+  if (points.length < 3 || !(h > 0)) { alert("Add at least 3 points and a height above 0"); return; }
+  $("sketch").style.display = "none";
+  add("sketch", { points: [...points], op: $("sop").value, p: { height: h }, pos: [0, h / 2, 0] });
+};
+
+// Hand control of the view
+let tracker = null, stream = null, last = null, spread = null, lastTime = -1;
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+function orbit(dx, dy, zoom) {
+  const s = new THREE.Spherical().setFromVector3(camera.position.clone().sub(controls.target));
+  s.theta += dx * 6;
+  s.phi = THREE.MathUtils.clamp(s.phi - dy * 6, 0.05, Math.PI - 0.05);
+  s.radius = THREE.MathUtils.clamp(s.radius * zoom, 30, 800);
+  camera.position.setFromSpherical(s).add(controls.target);
+}
+function hands(list) {
+  const pinched = list.filter(h => dist(h[4], h[8]) / dist(h[0], h[9]) < 0.35);
+  if (pinched.length === 2) {
+    const d = dist(pinched[0][8], pinched[1][8]);
+    if (spread) orbit(0, 0, spread / d);
+    spread = d; last = null;
+  } else if (pinched.length === 1) {
+    const p = pinched[0][8];
+    if (last) orbit(p.x - last.x, p.y - last.y, 1);
+    last = { x: p.x, y: p.y }; spread = null;
+  } else last = spread = null;
+}
+$("hand").onclick = async () => {
+  const button = $("hand"), video = $("video");
+  if (stream) {
+    stream.getTracks().forEach(t => t.stop());
+    stream = null; video.style.display = "none"; button.classList.remove("on");
+    return;
+  }
+  button.disabled = true;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" } });
+    video.srcObject = stream; video.style.display = "block";
+    await video.play();
+    if (!tracker) {
+      msg.textContent = "Loading hand tracking...";
+      const base = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+      const { HandLandmarker, FilesetResolver } = await import(base + "/+esm");
+      tracker = await HandLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(base + "/wasm"), {
+        baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" },
+        runningMode: "VIDEO", numHands: 2
+      });
+    }
+    button.classList.add("on");
+    msg.textContent = "Pinch to rotate, two-hand pinch to zoom";
+  } catch (e) {
+    msg.textContent = "Camera error: " + e.message;
+    stream?.getTracks().forEach(t => t.stop());
+    stream = null; video.style.display = "none";
+  }
+  button.disabled = false;
+};
+
+rebuild(); ui();
+renderer.setAnimationLoop(() => {
+  const video = $("video");
+  if (stream && tracker && video.readyState > 1 && video.currentTime !== lastTime) {
+    lastTime = video.currentTime;
+    hands(tracker.detectForVideo(video, performance.now()).landmarks);
+  }
+  controls.update();
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
