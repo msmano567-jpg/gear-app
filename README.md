@@ -1,1 +1,1 @@
-gear-app
+gear app
