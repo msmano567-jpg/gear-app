@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Hand Gear Viewer</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#06121f;color:#9fe8ff;font-family:sans-serif}
+  canvas{display:block}
+  #video{position:fixed;right:8px;bottom:8px;width:110px;border:1px solid #39c6ff;border-radius:8px;transform:scaleX(-1)}
+  #status{position:fixed;top:8px;left:8px;right:8px;text-align:center;font-size:15px}
+  #start{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);padding:14px 28px;font-size:18px;border:0;border-radius:30px;background:#39c6ff;color:#04131f}
+</style>
+</head>
+<body>
+<div id="status">Tap Start and allow the camera</div>
+<video id="video" playsinline muted></video>
+<button id="start">Start</button>
+
+<script type="module">
+import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js";
+
+const statusEl = document.getElementById("status");
+const video = document.getElementById("video");
+const button = document.getElementById("start");
+
+// 3D scene
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 100);
+camera.position.z = 8;
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+scene.add(new THREE.AmbientLight(0xffffff, 0.6));
+const light = new THREE.DirectionalLight(0xffffff, 2);
+light.position.set(3, 4, 5);
+scene.add(light);
+
+// Simple gear made in code (teeth are for display, not true involute profile)
+function makeGear(teeth = 16, outer = 2, root = 1.65, bore = 0.5) {
+  const shape = new THREE.Shape();
+  const step = Math.PI * 2 / teeth;
+  for (let i = 0; i < teeth; i++) {
+    [[0, root], [0.2, outer], [0.45, outer], [0.65, root]].forEach(([f, r], j) => {
+      const a = (i + f) * step;
+      const x = Math.cos(a) * r, y = Math.sin(a) * r;
+      (i === 0 && j === 0) ? shape.moveTo(x, y) : shape.lineTo(x, y);
+    });
+  }
+  shape.closePath();
+  const hole = new THREE.Path();
+  hole.absarc(0, 0, bore, 0, Math.PI * 2, true);
+  shape.holes.push(hole);
+  const geo = new THREE.ExtrudeGeometry(shape, { depth: 0.6, bevelEnabled: false });
+  geo.center();
+  const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x2aa8d8, metalness: 0.5, roughness: 0.35 }));
+  mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: 0xbff3ff })));
+  return mesh;
+}
+const gear = makeGear();
+scene.add(gear);
+
+function reset() { gear.rotation.set(0.4, -0.5, 0); gear.scale.setScalar(1); }
+reset();
+
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// Gestures
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const isPinch = h => dist(h[4], h[8]) / dist(h[0], h[9]) < 0.35;
+const isOpen = h => [[8, 6], [12, 10], [16, 14], [20, 18]].every(([tip, mid]) => dist(h[0], h[tip]) > dist(h[0], h[mid]) * 1.15);
+
+let lastPoint = null, lastSpread = null, openSince = 0;
+
+function handle(hands) {
+  const pinched = hands.filter(isPinch);
+  if (pinched.length === 2) {
+    const spread = dist(pinched[0][8], pinched[1][8]);
+    if (lastSpread) {
+      gear.scale.setScalar(THREE.MathUtils.clamp(gear.scale.x * spread / lastSpread, 0.3, 3));
+    }
+    lastSpread = spread; lastPoint = null; openSince = 0;
+    statusEl.textContent = "Zoom";
+  } else if (pinched.length === 1) {
+    const p = pinched[0][8];
+    if (lastPoint) {
+      gear.rotation.y -= (p.x - lastPoint.x) * 6;   // front camera is mirrored
+      gear.rotation.x += (p.y - lastPoint.y) * 6;
+    }
+    lastPoint = { x: p.x, y: p.y }; lastSpread = null; openSince = 0;
+    statusEl.textContent = "Rotate";
+  } else {
+    lastPoint = null; lastSpread = null;
+    if (hands.length === 1 && isOpen(hands[0])) {
+      openSince = openSince || performance.now();
+      if (performance.now() - openSince > 1500) reset();
+      statusEl.textContent = "Hold open palm to reset";
+    } else {
+      openSince = 0;
+      statusEl.textContent = hands.length ? "Pinch to control" : "Show your hand";
+    }
+  }
+}
+
+// Camera and hand tracking
+let tracker = null, lastTime = -1;
+
+button.onclick = async () => {
+  button.disabled = true;
+  try {
+    statusEl.textContent = "Opening camera...";
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: 640, height: 480 } });
+    await video.play();
+    statusEl.textContent = "Loading hand tracking (needs internet)...";
+    const base = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+    const { HandLandmarker, FilesetResolver } = await import(base + "/+esm");
+    const files = await FilesetResolver.forVisionTasks(base + "/wasm");
+    tracker = await HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" },
+      runningMode: "VIDEO",
+      numHands: 2
+    });
+    button.remove();
+  } catch (e) {
+    statusEl.textContent = "Error: " + e.message;
+    button.disabled = false;
+  }
+};
+
+renderer.setAnimationLoop(() => {
+  if (tracker && video.currentTime !== lastTime) {
+    lastTime = video.currentTime;
+    handle(tracker.detectForVideo(video, performance.now()).landmarks);
+  }
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
